@@ -1372,6 +1372,11 @@ class OnlineOrderFsPlugin extends Plugin
 
             $line = '[' . date('Y-m-d H:i:s') . '] ' . $out . "\n";
 
+            // Простая ротация: больше 20 МБ – текущий лог становится api.log.1
+            if (is_file($log) && @filesize($log) > 20 * 1024 * 1024) {
+                @rename($log, $log . '.1');
+            }
+
             @file_put_contents($log, $line, FILE_APPEND | LOCK_EX);
         } catch (\Throwable $e) {
             // Ошибка записи в лог
@@ -1404,19 +1409,14 @@ class OnlineOrderFsPlugin extends Plugin
         ];
 
         // -------- LOGGING  --------
-        $bodyStr = is_string($resp) ? $resp : json_encode($resp);
-        $len     = ($bodyStr !== null) ? strlen($bodyStr) : 0;
-        //$snippet = $len ? mb_substr($bodyStr, 0, 200, 'UTF-8') : '';
-        $snippet = $len ? $bodyStr : '';
+        // Только метод, адрес, статус и длину ответа. Тела запросов и ответов (ФИО, ИИН,
+        // телефоны из МИС, данные карт из epay) и заголовки (токены, ключи API) в лог не пишем.
+        $len = is_string($resp) ? strlen($resp) : 0;
 
-        $line = strtoupper($method) . ' ' . $url . "\n"
-        . 'HEADERS: [' . implode('; ', (array) $headers) . ']' . "\n"
-        . 'STATUS:' . $status . "\n"
-        . ($err ? ' ERROR: ' . $err . "\n" : '')
-        //. ($resp ? 'RESPONSE: ' . $resp . "\n" : '')
-        . 'LEN: ' . $len . "\n"
-            . ($snippet ? 'RESPONCE BODY: ' . str_replace(["\r", "\n"], ' ', $snippet) . "\n" : '')
-            . '-----------------------' . "\n";
+        $line = strtoupper($method) . ' ' . $this->redactUrl($url)
+            . ' STATUS:' . $status
+            . ' LEN:' . $len
+            . ($err ? ' ERROR: ' . str_replace(["\r", "\n"], ' ', $err) : '');
 
         $this->log($line);
         // --------------------------------------------------------------
@@ -1437,6 +1437,12 @@ class OnlineOrderFsPlugin extends Plugin
         }
 
         return $timestamp . $random; // например: 173272345678901 (15 цифр)
+    }
+
+    // Адрес для лога: значения параметров с ПДн (ИИН и т.п.) заменяются на ***
+    private function redactUrl(string $url): string
+    {
+        return preg_replace('~([?&](?:iin|pid|fio|phone|email|bdate|birthdate|secret|token)=)[^&#]*~i', '$1***', $url);
     }
 
     // Номер заказа в формате genUniqueId(): ровно 15 цифр

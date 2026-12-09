@@ -843,22 +843,45 @@ class OnlineOrderFsPlugin extends Plugin
         // Определяем язык используя существующую функцию detectLang()
         $currentLang = $this->detectLang();
 
-        $_SESSION['order'] = $in['order'];
+        // Номер заказа выдает только сервер: saved_id из присланного заказа не принимаем,
+        // иначе клиент сам выбирает имя файла черновика и invoiceId для банка.
+        $prevId = $_SESSION['order']['saved_id'] ?? null;
+
+        $order = (isset($in['order']) && is_array($in['order'])) ? $in['order'] : [];
+        unset($order['saved_id']);
+
+        $_SESSION['order'] = $order;
         $_SESSION['order']['language'] = $currentLang;  // добавляем язык в сессию
 
         $t      = explode(';', isset($_SESSION['order']['slot']) ? $_SESSION['order']['slot'] : '');
         $start  = isset($t[0]) ? $t[0] : (isset($_SESSION['order']['slot']) ? $_SESSION['order']['slot'] : '');
         $finish = (isset($t[0]) && isset($t[1])) ? date('H:i', strtotime($t[0] . ' +' . (int) $t[1] . ' minutes')) : null;
 
-        $id  = isset($_SESSION['order']['saved_id']) ? $_SESSION['order']['saved_id'] : $this->genUniqueId();
+        $ctype  = (int) ($_SESSION['order']['ctype'] ?? 0);
+        $doctor = (int) ($_SESSION['order']['doctor'] ?? 0);
+        if ($ctype <= 0 || $doctor <= 0 || trim((string) $start) === '' || strtotime($start) === false) {
+            $this->json(['result' => 0, 'error' => 'order_incomplete'], 422);
+            return;
+        }
+
+        // Цена – только из МИС по типу консультации, не из формы.
+        $amount = $this->consultPrice($ctype);
+        if ($amount <= 0) {
+            $this->json(['result' => 0, 'error' => 'price_unavailable'], 502);
+            return;
+        }
+
+        // Черновик из этой же сессии переиспользуем, пока он не оплачен
+        $prevRow = ($prevId && $this->isServerOrderId((string) $prevId)) ? $this->fileLoad($prevId) : null;
+        $id = ($prevRow && empty($prevRow['paid'])) ? (string) $prevId : $this->genUniqueId();
 
         $row = [
             'uniqueID'      => $id,
-            'ctype'         => isset($_SESSION['order']['ctype']) ? $_SESSION['order']['ctype'] : null,
-            'doctor'        => isset($_SESSION['order']['doctor']) ? $_SESSION['order']['doctor'] : null,
+            'ctype'         => $ctype,
+            'doctor'        => $doctor,
             'time'          => $start,
             'finish'        => $finish,
-            'amount'        => isset($_SESSION['order']['amount']) ? $_SESSION['order']['amount'] : null,
+            'amount'        => $amount,
             'iin'           => isset($_SESSION['order']['iin']) ? $_SESSION['order']['iin'] : null,
             'pid'           => isset($_SESSION['order']['pid']) ? $_SESSION['order']['pid'] : null,
             'fullname'      => isset($_SESSION['order']['fio']) ? $_SESSION['order']['fio'] : null,
@@ -894,6 +917,13 @@ class OnlineOrderFsPlugin extends Plugin
             return;
         }
 
+        // Оплачивать можно только черновик своей сессии
+        $orderId = (string) $orderId;
+        if (!$this->isServerOrderId($orderId) || $orderId !== (string) ($_SESSION['order']['saved_id'] ?? '')) {
+            $this->json(['ok'=>false, 'error'=>'order_not_found'], 404);
+            return;
+        }
+
         // грузим драфт; если надо — частично обновляем из $in['order']
         $draft = $this->fileLoad($orderId);
         if (!$draft || !is_array($draft)) {
@@ -902,9 +932,9 @@ class OnlineOrderFsPlugin extends Plugin
         }
 
         // merge c входящими полями (необязательный шаг)
+        // Сумма – только из черновика (ее ставит apiSaveOrder по цене из МИС)
         if (isset($in['order']) && is_array($in['order'])) {
             $ord = $in['order'];
-            $draft['amount'] = isset($ord['amount']) ? (float)$ord['amount'] : ($draft['amount'] ?? 0);
             $draft['email']  = $ord['email']  ?? ($ord['patient']['email']  ?? ($draft['email'] ?? null));
             $draft['lname']  = $ord['lname']  ?? ($ord['patient']['lname']  ?? ($draft['lname'] ?? null));
             $draft['gname']  = $ord['gname']  ?? ($ord['patient']['gname']  ?? ($draft['gname'] ?? null));
@@ -975,9 +1005,9 @@ class OnlineOrderFsPlugin extends Plugin
     {
         // 1) Определяем ID заказа (согласно документации используется invoiceId)
         // Halyk Bank TEST может не передавать параметры в backLink, поэтому проверяем сессию
-        $id = $in['invoiceId'] ?? $in['invoiceID'] ?? $in['order_id'] ?? ($_SESSION['order']['saved_id'] ?? null);
+        $id = (string) ($in['invoiceId'] ?? $in['invoiceID'] ?? $in['order_id'] ?? ($_SESSION['order']['saved_id'] ?? ''));
 
-        if (!$id) {
+        if ($id === '' || !$this->isServerOrderId($id)) {
             $this->renderTemplate('fail');
             return;
         }
@@ -993,43 +1023,23 @@ class OnlineOrderFsPlugin extends Plugin
         //    Если paid != 1, значит callback либо не пришёл, либо пришёл для неправильного invoiceId
         //    В этом случае делаем проверку статуса через API Halyk Bank
         if (empty($row['paid']) || $row['paid'] != 1) {
-            // Проверяем статус через API банка
-            $statusData = $this->checkPaymentStatus($id);
+            // Проверяем статус через API банка: resultCode 100, AUTH/CHARGE и сумма черновика
+            $tx = $this->verifyPaidInBank($id, $row);
 
-            if ($statusData) {
-                // Разбираем ответ согласно документации:
-                // resultCode: "100" = SUCCESS, "101" = unsuccessful, "102" = not found
-                // statusName: "CHARGE" = успешная оплата, "FAILED" = ошибка и т.д.
-                $resultCode = (string)($statusData['resultCode'] ?? '');
-                $statusName = strtoupper($statusData['transaction']['statusName'] ?? '');
-
-                // Согласно документации Halyk Bank:
-                // resultCode=100 + statusName=(AUTH|CHARGE) = успешная оплата
-                // AUTH = авторизация прошла (деньги заблокированы), CHARGE = деньги списаны
-                if ($resultCode === '100' && ($statusName === 'CHARGE' || $statusName === 'AUTH')) {
-                    // Оплата успешно прошла! Обновляем статус заказа
-                    $row['paid'] = 1;
-                    $row['paid_at'] = date('Y-m-d H:i:s');
-                    $row['payment_status'] = $statusName; // сохраняем статус (AUTH или CHARGE)
-                    $row['payment_api_check'] = true; // отмечаем что оплата подтверждена через API
-                    $this->fileStore($id, $row);
-                    // Продолжаем обработку как успешную оплату (не делаем return)
-                } else {
-                    // Оплата действительно не прошла
-                    $_SESSION['order'] = $row;
-                    $_SESSION['order']['payment'] = [
-                        'success' => false,
-                        'reason'  => 'Оплата не подтверждена банком (код: ' . $resultCode . ', статус: ' . $statusName . ')',
-                    ];
-                    $this->renderTemplate('fail');
-                    return;
-                }
+            if ($tx !== null) {
+                // Оплата подтверждена банком. Обновляем статус заказа
+                $row['paid'] = 1;
+                $row['paid_at'] = date('Y-m-d H:i:s');
+                $row['payment_status'] = strtoupper((string) ($tx['statusName'] ?? '')); // AUTH или CHARGE
+                $row['payment_type'] = $tx['paymentType'] ?? null;
+                $row['payment_api_check'] = true; // отмечаем что оплата подтверждена через API
+                $this->fileStore($id, $row);
+                // Продолжаем обработку как успешную оплату (не делаем return)
             } else {
-                // Не удалось проверить статус через API
                 $_SESSION['order'] = $row;
                 $_SESSION['order']['payment'] = [
                     'success' => false,
-                    'reason'  => 'Оплата не подтверждена банком (не удалось проверить статус)',
+                    'reason'  => 'Оплата не подтверждена банком',
                 ];
                 $this->renderTemplate('fail');
                 return;
@@ -1085,6 +1095,13 @@ class OnlineOrderFsPlugin extends Plugin
         // БЕЗОПАСНОСТЬ: Если нет ID заказа, значит это не валидная попытка оплаты
         // Перенаправляем на главную страницу
         if (!$id) {
+            header('Location: /');
+            exit;
+        }
+
+        // Удалять черновик и снимать бронь слота можно только своей сессии:
+        // иначе любой, кто знает номер чужого заказа, сотрет его до колбэка банка
+        if ((string) $id !== (string) ($_SESSION['order']['saved_id'] ?? '')) {
             header('Location: /');
             exit;
         }
@@ -1230,8 +1247,8 @@ class OnlineOrderFsPlugin extends Plugin
     private function apiPaymentCallback($in)
     {
         // Согласно документации Halyk используется invoiceId (не invoiceID)
-        $id = $in['invoiceId'] ?? $in['invoiceID'] ?? $in['order_id'] ?? null;
-        if (!$id) {
+        $id = (string) ($in['invoiceId'] ?? $in['invoiceID'] ?? $in['order_id'] ?? '');
+        if ($id === '' || !$this->isServerOrderId($id)) {
             $this->json(['result' => 0, 'error' => 'id_required'], 400);
             return;
         }
@@ -1242,15 +1259,33 @@ class OnlineOrderFsPlugin extends Plugin
             return;
         }
 
+        // Повторный колбэк по уже оплаченному и переданному в МИС заказу – ничего не делаем
+        if (!empty($row['paid']) && !empty($row['mis_sent'])) {
+            $this->json(['result' => 1]);
+            return;
+        }
+
         // Согласно документации Halyk: code: "ok" для успеха, code: "error" для ошибки
         $code = strtolower($in['code'] ?? '');
         $status = strtolower($in['status'] ?? '');
+        $claimsPaid = ($code === 'ok' || in_array($status, ['paid', 'success', 'completed', 'authorized'], true));
 
-        // Проверяем code (приоритет) или status (для обратной совместимости)
-        $paid = ($code === 'ok' || in_array($status, ['paid', 'success', 'completed', 'authorized'], true)) ? 1 : 0;
+        // Колбэк не подписан и подделывается (06.12.2026 так и было), поэтому
+        // "оплачено" ставим только после подтверждения в check-status банка.
+        $tx = $claimsPaid ? $this->verifyPaidInBank($id, $row) : null;
+        $paid = ($tx !== null || !empty($row['paid'])) ? 1 : 0;
+
+        if ($claimsPaid && $tx === null && empty($row['paid'])) {
+            $this->log('callback: оплата не подтверждена банком, invoiceId=' . $id);
+        }
 
         $row['paid'] = $paid;
-        $row['transactionId'] = $in['id'] ?? $in['transactionId'] ?? $in['payment_id'] ?? null;
+        $row['transactionId'] = $tx['id'] ?? $in['id'] ?? $in['transactionId'] ?? $in['payment_id'] ?? null;
+        if ($tx !== null) {
+            $row['payment_status'] = strtoupper((string) ($tx['statusName'] ?? ''));
+            $row['payment_type']   = $tx['paymentType'] ?? null;
+            $row['paid_at']        = date('Y-m-d H:i:s');
+        }
 
         // Сохраняем дополнительные поля от Halyk (согласно документации)
         $row['payment'] = [
@@ -1402,5 +1437,62 @@ class OnlineOrderFsPlugin extends Plugin
         }
 
         return $timestamp . $random; // например: 173272345678901 (15 цифр)
+    }
+
+    // Номер заказа в формате genUniqueId(): ровно 15 цифр
+    private function isServerOrderId(string $id): bool
+    {
+        return (bool) preg_match('~\A\d{15}\z~', $id);
+    }
+
+    // Цена консультации из МИС (checktype -> www_price); 0, если узнать не удалось
+    private function consultPrice(int $ctype): float
+    {
+        $res = $this->misSilent('checktype', ['id' => $ctype]);
+        if (!is_array($res) || (isset($res['ok']) && $res['ok'] === false)) {
+            return 0.0;
+        }
+
+        $data = $res;
+        while (is_array($data) && isset($data['data']) && is_array($data['data'])) {
+            $data = $data['data'];
+        }
+
+        return (float) ($data['amount'] ?? 0);
+    }
+
+    /**
+     * Проверка оплаты в банке: заказ считается оплаченным, только если check-status
+     * вернул resultCode 100, статус AUTH/CHARGE и ту же сумму, что в черновике.
+     * Тело колбэка и параметры backLink подделываются, поэтому им не верим.
+     * Возвращает transaction из ответа банка или null.
+     */
+    private function verifyPaidInBank(string $id, array $row): ?array
+    {
+        $statusData = $this->checkPaymentStatus($id);
+        if (!is_array($statusData)) {
+            return null;
+        }
+
+        $tx = (isset($statusData['transaction']) && is_array($statusData['transaction'])) ? $statusData['transaction'] : [];
+        $resultCode = (string) ($statusData['resultCode'] ?? '');
+        $statusName = strtoupper((string) ($tx['statusName'] ?? ''));
+
+        if ($resultCode !== '100' || !in_array($statusName, ['AUTH', 'CHARGE'], true)) {
+            return null;
+        }
+
+        $txInvoice = (string) ($tx['invoiceID'] ?? $tx['invoiceId'] ?? $id);
+        if ($txInvoice !== $id) {
+            return null;
+        }
+
+        $expected = round((float) ($row['amount'] ?? 0), 2);
+        $paid     = round((float) ($tx['amount'] ?? 0), 2);
+        if ($expected <= 0 || abs($paid - $expected) > 0.009) {
+            return null;
+        }
+
+        return $tx;
     }
 }

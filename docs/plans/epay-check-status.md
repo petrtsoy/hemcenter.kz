@@ -4,14 +4,13 @@
 ApplePay, CardID, HalykId, PAN, QR, Credit, LOAN, INSTALLMENT и др.). Бой перенесен с 14.12 на 10.12.2026
 (письмо epay); код к этому готов, см. ниже.
 
-Правки не обязательны: `checkPaymentStatus()` (`user/plugins/online-order-fs/online-order-fs.php`)
-возвращает JSON как есть, `apiPaymentConfirm()` читает только `resultCode` ('100') и
-`transaction.statusName` (CHARGE/AUTH); лишние поля проходят мимо.
+Как устроено с 09.12.2026 (`user/plugins/online-order-fs/online-order-fs.php`): оплату подтверждает
+только `verifyPaidInBank()` – запрос check-status, `resultCode` '100', `statusName` AUTH/CHARGE, тот же
+`invoiceID` и сумма черновика. Колбэк (`postLink`) и возврат браузера (`backLink`) сами по себе ничего
+не решают. Новое поле `paymentType` из ответа сохраняется в черновик как `payment_type`, остальные
+лишние поля проходят мимо.
 
-- [ ] (по желанию) Сохранять `paymentType` и блок `transaction` в `$row['payment']` при подтверждении
-      через API-фоллбэк (сейчас там только `payment_status` и `payment_api_check`, а у колбэка весь
-      запрос лежит в `payment.raw`). Нужно для разбора споров: LOAN/INSTALLMENT по возвратам ведут
-      себя не как карта. 3–4 строки.
+- [x] Сохранять `paymentType` при подтверждении оплаты (09.12.2026, c39a839).
 - [x] Боевой оверрайд `user/config/plugins/online-order-fs.yaml` на сервере (09.12.2026).
       16.08.2026 в 12:32 файл переписали без секции `payment` (старый остался как
       `online-order-fs.yaml.bak`), и плагин взял тестовые дефолты из своего yaml: по `api.log` с
@@ -37,7 +36,16 @@ ApplePay, CardID, HalykId, PAN, QR, Credit, LOAN, INSTALLMENT и др.). Бой 
       МИС и epay, включая `checkiin` с данными пациентов, 560 МБ. Теперь одна строка: метод, адрес
       с маской ИИН, статус, длина; ротация на 20 МБ. Старый лог на сервере (`api.log.1`) и
       локальная копия переписаны без тел и заголовков.
-- [ ] МИС: отказ от дублей по `schp_weborder` и логирование 422 в `saveorder` – отдельная задача
-      в репо mis.
+- [x] Проверка на бою 09.12.2026 без списания денег: тестовый черновик (подложены цена 1 и чужой
+      `saved_id`) получил цену 13 000 из МИС и серверный номер; боевой `epay-oauth.homebank.kz`
+      выдал токен, `epay-api.homebank.kz/check-status` ответил 200; поддельный колбэк по черновику
+      отбит, `paid` остался 0. Реальный платеж картой не проверялся.
+- [x] Блок выходных узлов Tor (403 на `/api/onlineorder`) и fail2ban (20 ответов 4xx за минуту – бан
+      на час) на сервере edu, 09.12.2026. Описание и проверка – репо ops,
+      `docs/hemcenter-api-protection.md` (b9327ed).
+- [ ] МИС: отказ от дублей по `schp_weborder` и логирование 422 в `saveorder` сделаны в репо mis
+      (master, 77423128), на боевую МИС не выкачены.
+- [ ] Сменить ключ HR API и JWT-секрет сайта для МИС (`hr.api_key`, `auth.secret` в боевом
+      оверрайде): до 09.12 они попадали в `api.log` с заголовками запросов.
 - [ ] Боевые настройки оплаты живут только на сервере в git-отслеживаемом файле; при выкате их
       легко затереть снова. Подумать о переносе в `user/env/hemcenter.kz/config/plugins/`.
